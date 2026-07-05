@@ -25,6 +25,7 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import contextlib
 import logging
 import os
 from os.path import exists, isfile
@@ -33,6 +34,7 @@ import re
 import shutil
 import sys
 import textwrap
+import time
 
 import click
 
@@ -40,12 +42,17 @@ from . import (
     Apprise,
     AppriseAsset,
     AppriseConfig,
+    AppriseResultStatus,
     NotificationManager,
     PersistentStore,
     __copyright__,
     __license__,
     __title__,
     __version__,
+)
+from .apprise import (
+    _abandoned_call_descriptions,
+    _any_abandoned_calls_still_running,
 )
 from .common import (
     NOTIFY_FORMATS,
@@ -89,6 +96,31 @@ DEFAULT_ENV_APPRISE_PLUGIN_PATH = "APPRISE_PLUGIN_PATH"
 
 # Defines the override path for the persistent storage
 DEFAULT_ENV_APPRISE_STORAGE_PATH = "APPRISE_STORAGE_PATH"
+
+# When notify() reports an overall TIMEOUT, one or more abandoned service
+# calls may still be running in a background thread. Python's normal
+# interpreter shutdown would otherwise block on them regardless: the
+# concurrent.futures.thread module registers a process-wide atexit hook
+# that joins every ThreadPoolExecutor worker thread ever created,
+# defeating the entire point of having given up on it already. Rather
+# than deciding immediately, main() waits up to this much longer first --
+# to give an abandoned call a real chance to finish naturally -- before
+# deciding whether a hard exit is actually necessary; see main()'s
+# handling of AppriseResultStatus.TIMEOUT below. This is a ceiling, not
+# a fixed delay: _wait_for_abandoned_calls() polls every
+# CLI_TIMEOUT_EXIT_POLL_INTERVAL and returns as soon as every abandoned
+# call has actually finished, rather than always waiting out the full
+# window -- and if that happens, a normal ctx.exit() is all that's
+# needed (nothing is left running for the atexit hook to hang on), so
+# the more disruptive _force_exit() below is only ever reached when
+# something is genuinely still stuck after the whole grace period.
+CLI_TIMEOUT_EXIT_GRACE_SECONDS = 5.0
+
+# How often _wait_for_abandoned_calls() checks whether the abandoned
+# call(s) have finished, while polling up to CLI_TIMEOUT_EXIT_GRACE_
+# SECONDS. Small enough to notice promptly once they're done; large
+# enough that the polling loop itself is not a meaningful CPU cost.
+CLI_TIMEOUT_EXIT_POLL_INTERVAL = 0.25
 
 # Defines our click context settings adding -h to the additional options that
 # can be specified to get the help menu to come up
@@ -474,6 +506,110 @@ class CustomHelpCommand(click.Command):
         self.format_epilog(ctx, formatter)
 
 
+def _wait_for_abandoned_calls(timeout: float) -> bool:
+    """Poll up to ``timeout`` seconds for any abandoned service call
+    (see _any_abandoned_calls_still_running()) to finish naturally.
+
+    Returns True once nothing is left running.
+    """
+    # Logged once, at DEBUG only: _abandoned_call_descriptions()
+    # includes each service's url(privacy=True), so this stays out of
+    # the default log level even though the privacy mask is applied.
+    # This only reflects what Apprise itself dispatched and is still
+    # waiting on -- a plugin whose underlying library manages its own
+    # separate background resources (e.g. a persistent connection kept
+    # alive independently) is invisible here regardless of whether
+    # it's also still running.
+    descriptions = _abandoned_call_descriptions()
+    logger.debug(
+        "One or more services timed out. Waiting up to %.1fs for the "
+        "following still-running call(s) to finish naturally: %s",
+        timeout,
+        ", ".join(descriptions)
+        if descriptions
+        else "(none currently tracked as still running)",
+    )
+    elapsed = 0.0
+    while elapsed < timeout:
+        if not _any_abandoned_calls_still_running():
+            logger.debug(
+                "Abandoned service call(s) finished naturally after "
+                "%.2fs; a normal exit is safe.",
+                elapsed,
+            )
+            return True
+        sleep_for = min(CLI_TIMEOUT_EXIT_POLL_INTERVAL, timeout - elapsed)
+        time.sleep(sleep_for)
+        elapsed += sleep_for
+
+    still_running = _any_abandoned_calls_still_running()
+    if still_running:
+        logger.debug(
+            "%.1fs elapsed with a call still running; a hard exit is needed.",
+            timeout,
+        )
+    return not still_running
+
+
+def _force_exit(apobj: Apprise, status: AppriseResultStatus) -> None:
+    """Unconditionally end the process, skipping Python's normal
+    shutdown sequence entirely.
+    """
+    # PersistentStoreMode.AUTO (the default) only writes a service's
+    # cached changes to disk when its PersistentStore object is
+    # garbage collected -- normally at the end of a normal interpreter
+    # shutdown. os._exit() below skips that entirely, for every
+    # service in this batch, not just an abandoned one, so anything
+    # cached during this run would otherwise simply never reach disk.
+    #
+    # Each service is flushed independently: a failing flush (a full
+    # disk, a busy store, one still being written to by an abandoned
+    # worker, ...) must never prevent the hard exit below, and must
+    # not stop the remaining services from getting their own chance to
+    # flush either -- one bad store shouldn't cost every other one its
+    # own flush.
+    for service in apobj:
+        try:
+            logger.trace(
+                "Flushing persistent store for service: %s",
+                service.url(privacy=True),
+            )
+            service.flush_store()
+
+        except Exception as e:
+            logger.warning(
+                "Failed to flush a persistent store before forced "
+                "exit; continuing with the remaining services."
+            )
+            logger.debug(f"Persistent Store Exception: {e!s}")
+
+    # logging.shutdown() flushes and closes every handler -- normally
+    # run automatically via its own atexit hook, but os._exit() below
+    # skips all atexit processing, so it's called explicitly here.
+    # Each call is independently suppressed: these serve three
+    # unrelated purposes (closing log handlers, flushing stdout,
+    # flushing stderr), so one raising -- logging itself is what could
+    # be broken here, with nowhere reliable left to report it -- must
+    # not stop the other two from at least being attempted.
+    with contextlib.suppress(Exception):
+        logging.shutdown()
+    with contextlib.suppress(Exception):
+        sys.stdout.flush()
+    with contextlib.suppress(Exception):
+        sys.stderr.flush()
+
+    # os._exit() terminates the process immediately at the OS level,
+    # bypassing the thread-joining atexit hook entirely. As a side
+    # effect, this also actually stops any still-running abandoned
+    # call outright -- unlike Python-level cancellation, which cannot
+    # preempt a single in-flight call while staying in the same
+    # process. Everything above is individually guarded (per-service
+    # try/except, per-call contextlib.suppress) specifically so
+    # nothing -- an unexpected exception, a broken handler, anything --
+    # can ever prevent this from running.
+    os._exit(status)
+
+
 @click.command(context_settings=CONTEXT_SETTINGS, cls=CustomHelpCommand)
 @click.option(
     "--body",
@@ -615,6 +751,34 @@ class CustomHelpCommand(click.Command):
     ),
 )
 @click.option(
+    "--limit",
+    "-L",
+    default=0,
+    type=float,
+    metavar="SECONDS",
+    help=(
+        "Cap how long (in seconds) this whole notification run is "
+        "allowed to take before Apprise gives up on whatever hasn't "
+        "finished and moves on. Accepts a whole number or a decimal "
+        "(e.g. 2.5). By default (0) there is no such cap for this run --"
+        " see --service-limit for the per-service default instead."
+    ),
+)
+@click.option(
+    "--service-limit",
+    "-SL",
+    default=None,
+    type=float,
+    metavar="SECONDS",
+    help=(
+        "Cap how long (in seconds) each individual service can run "
+        "on its own before Apprise gives up on it. "
+        "Accepts a whole number or a decimal (e.g. 2.5), or 0 to turn "
+        "this per-service patience off entirely. Leave unset to keep "
+        f"Apprise's own default ({AppriseAsset._service_timeout})."
+    ),
+)
+@click.option(
     "--disable-async",
     "-Da",
     is_flag=True,
@@ -693,6 +857,8 @@ def main(
     tag,
     input_format,
     dry_run,
+    limit,
+    service_limit,
     recursion_depth,
     verbose,
     disable_async,
@@ -886,6 +1052,8 @@ def main(
         storage_idlen=storage_uid_length,
         # Define if we flush to disk as soon as possible or not when required
         storage_mode=storage_mode,
+        # Apply the optional per-service delivery budget to every plugin.
+        service_timeout=service_limit,
     )
 
     # Create our Apprise object
@@ -1252,7 +1420,7 @@ def main(
                         click.echo(
                             "{:>10}: {}".format(
                                 "tags",
-                                ", ".join(str(t) for t in entry.tags),
+                                ", ".join(sorted(str(t) for t in entry.tags)),
                             )
                         )
 
@@ -1301,14 +1469,19 @@ def main(
             # if no body was specified, then read from STDIN
             body = click.get_text_stream("stdin").read()
 
-        # now print it out
+        # Send the notification. AppriseResult.status maps directly to the
+        # process exit values handled after the dry-run branch.
         result = a.notify(
             body=body,
             title=title,
             notify_type=notification_type,
             tag=tags,
             attach=attach,
+            timeout=limit,
         )
+
+        status = result.status
+
     else:
         # Number of columns to assume in the terminal.  In future, maybe this
         # can be detected and made dynamic. The actual column count is 80, but
@@ -1345,26 +1518,28 @@ def main(
                 click.echo(
                     "{:>10}: {}".format(
                         "tags",
-                        ", ".join(str(t) for t in server.tags),
+                        ", ".join(sorted(str(t) for t in server.tags)),
                     )
                 )
 
-        # Initialize a default response of nothing matched, otherwise
-        # if we matched at least one entry, we can return True
-        result = None if url is None else True
+        # Dry-run never calls notify(), so there is no AppriseResult here;
+        # map the same two outcomes (nothing matched / at least one match)
+        # onto the identical status enum so the exit call below is single.
+        status = (
+            AppriseResultStatus.NOMATCH
+            if url is None
+            else AppriseResultStatus.SUCCESS
+        )
 
-    if result is None:
-        # There were no notifications set.  This is a result of just having
-        # empty configuration files and/or being to restrictive when filtering
-        # by specific tag(s)
+    if status == AppriseResultStatus.TIMEOUT and not _wait_for_abandoned_calls(
+        CLI_TIMEOUT_EXIT_GRACE_SECONDS
+    ):
+        _force_exit(a, status)
 
-        # Exit code 3 is used since Click uses exit code 2 if there is an
-        # error with the parameters specified
-        ctx.exit(3)
-
-    elif result is False:
-        # At least 1 notification service failed to send
-        ctx.exit(1)
-
-    # else:  We're good!
-    ctx.exit(0)
+    # AppriseResultStatus values were chosen to equal the exit codes this
+    # CLI has always used: 0 (success), 1 (at least one notification
+    # service failed to send), and 3 (nothing matched -- either empty
+    # configuration files or an overly restrictive tag filter).  Exit code
+    # 2 is intentionally skipped by AppriseResultStatus since Click itself
+    # uses it when the command line was invoked with bad parameters.
+    ctx.exit(status)

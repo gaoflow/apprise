@@ -73,6 +73,19 @@ The Apprise options are as follows:
   Send notifications synchronously (one after the other) instead of
   all at once.
 
+  `-L`, `--limit=`<SECONDS>:
+  Give up on the whole notification run if it's taking too long and
+  move on. Accepts a whole number or a decimal, e.g. `-L 10` or
+  `-L 2.5`. Left at its default of `0`, there's no such cap on the
+  run as a whole; see `--service-limit` below for per-service patience.
+
+  `-SL`, `--service-limit=`<SECONDS>:
+  Change how long any one service is allowed to take on its own before
+  Apprise gives up on it and moves on. Accepts a whole number or a
+  decimal, e.g. `-SL 10` or `-SL 2.5`, or `0` to turn this per-service
+  patience off entirely. Leave it unset and Apprise just uses its own
+  sensible built-in default.
+
   `-R`, `--recursion-depth`<INTEGER>:
   The number of recursive import entries that can be loaded from within
   Apprise configuration. By default this is set to 1. If this is set to

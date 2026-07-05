@@ -1,6 +1,6 @@
 .\" generated with Ronn-NG/v0.10.1
 .\" http://github.com/apjanke/ronn-ng/tree/0.10.1
-.TH "APPRISE" "1" "May 2026" "Chris Caron <lead2gold@gmail.com>"
+.TH "APPRISE" "1" "July 2026" "Chris Caron <lead2gold@gmail.com>"
 .SH "NAME"
 \fBapprise\fR \- Push Notifications that work with just about every platform!
 .SH "SYNOPSIS"
@@ -63,6 +63,10 @@ Tag values may include an optional priority prefix and/or retry suffix:
 .IP "" 0
 .P
 \fB\-Da\fR, \fB\-\-disable\-async\fR: Send notifications synchronously (one after the other) instead of all at once\.
+.P
+\fB\-L\fR, \fB\-\-limit=\fR\fISECONDS\fR: Give up on the whole notification run if it's taking too long and move on\. Accepts a whole number or a decimal, e\.g\. \fB\-L 10\fR or \fB\-L 2\.5\fR\. Left at its default of \fB0\fR, there's no such cap on the run as a whole; see \fB\-\-service\-limit\fR below for per\-service patience\.
+.P
+\fB\-SL\fR, \fB\-\-service\-limit=\fR\fISECONDS\fR: Change how long any one service is allowed to take on its own before Apprise gives up on it and moves on\. Accepts a whole number or a decimal, e\.g\. \fB\-SL 10\fR or \fB\-SL 2\.5\fR, or \fB0\fR to turn this per\-service patience off entirely\. Leave it unset and Apprise just uses its own sensible built\-in default\.
 .P
 \fB\-R\fR, \fB\-\-recursion\-depth\fR\fIINTEGER\fR: The number of recursive import entries that can be loaded from within Apprise configuration\. By default this is set to 1\. If this is set to zero, then import statements found in any configuration is ignored\.
 .P

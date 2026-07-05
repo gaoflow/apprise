@@ -27,6 +27,7 @@
 
 import asyncio
 from collections.abc import Generator
+import contextvars
 from datetime import tzinfo
 from functools import partial
 import math
@@ -730,8 +731,21 @@ class NotifyBase(URLBase):
             # TODO: In the future, allow plugins to supply a native
             # async_send() method.
             async def do_send(**kwargs2):
+                """Run one prepared send() call in the executor.
+
+                The kwargs are already normalized by _build_send_calls();
+                this wrapper only preserves contextvars while moving the
+                blocking send() call off the event loop.
+                """
                 send = partial(self.send, **kwargs2)
-                result = await loop.run_in_executor(None, send)
+                # run_in_executor() does not propagate this coroutine's
+                # context (e.g. apprise.logger's per-attempt log capture,
+                # which is tracked via a ContextVar) into the worker
+                # thread on its own -- explicitly capturing and running
+                # under it here is what lets a warning/error self.send()
+                # logs still be attributed to this specific attempt.
+                ctx = contextvars.copy_context()
+                result = await loop.run_in_executor(None, ctx.run, send)
                 return result
 
             # gather() all calls in parallel.
@@ -1314,6 +1328,22 @@ class NotifyBase(URLBase):
             )
 
         return self.__store
+
+    def flush_store(self) -> None:
+        """Write this service's persistent store to disk if it was used.
+
+        A no-op if self.store was never accessed this run. In
+        PersistentStoreMode.AUTO (the default), writes made via
+        self.store.set()/clear() are only kept in memory until flushed;
+        normally that happens naturally when this object is garbage
+        collected (PersistentStore.__del__ calls flush()). A caller
+        that is about to end the process by some means other than
+        normal interpreter shutdown -- which runs pending finalizers,
+        including that one -- needs to call this explicitly first, or
+        those in-memory changes are simply never written.
+        """
+        if self.__store is not None:
+            self.__store.flush()
 
     @property
     def tzinfo(self) -> tzinfo:

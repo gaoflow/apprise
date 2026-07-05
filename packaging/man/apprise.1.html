@@ -166,6 +166,19 @@ accept them).</li>
   Send notifications synchronously (one after the other) instead of
   all at once.</p>
 
+<p><code>-L</code>, <code>--limit=</code><var>SECONDS</var>:
+  Give up on the whole notification run if it's taking too long and
+  move on. Accepts a whole number or a decimal, e.g. <code>-L 10</code> or
+  <code>-L 2.5</code>. Left at its default of <code>0</code>, there's no such cap on the
+  run as a whole; see <code>--service-limit</code> below for per-service patience.</p>
+
+<p><code>-SL</code>, <code>--service-limit=</code><var>SECONDS</var>:
+  Change how long any one service is allowed to take on its own before
+  Apprise gives up on it and moves on. Accepts a whole number or a
+  decimal, e.g. <code>-SL 10</code> or <code>-SL 2.5</code>, or <code>0</code> to turn this per-service
+  patience off entirely. Leave it unset and Apprise just uses its own
+  sensible built-in default.</p>
+
 <p><code>-R</code>, <code>--recursion-depth</code><var>INTEGER</var>:
   The number of recursive import entries that can be loaded from within
   Apprise configuration. By default this is set to 1. If this is set to
@@ -481,7 +494,7 @@ configuration that you want and only specifically notify a subset of them:</p>
 
   <ol class='man-decor man-foot man foot'>
     <li class='tl'>Chris Caron &lt;lead2gold@gmail.com&gt;</li>
-    <li class='tc'>May 2026</li>
+    <li class='tc'>July 2026</li>
     <li class='tr'>apprise(1)</li>
   </ol>
 
